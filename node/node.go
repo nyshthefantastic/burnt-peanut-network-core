@@ -6,6 +6,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nyshthefantastic/burnt-peanut-network-core/internal/memtransport"
+
 	"github.com/nyshthefantastic/burnt-peanut-network-core/credit"
 	"github.com/nyshthefantastic/burnt-peanut-network-core/dag"
 	"github.com/nyshthefantastic/burnt-peanut-network-core/discovery"
@@ -37,6 +39,13 @@ type Node struct {
 
 	transport Transport
 	signer    Signer
+	chain     *transfer.StoreChain
+	files     transfer.FileStorage
+
+	mu            sync.Mutex
+	policy        pb.ServicePolicy
+	peerHandshake *pb.HandshakeMsg
+	activeInbox   *memtransport.Endpoint
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -67,15 +76,16 @@ func New(store *storage.Store, transport Transport, maxConcurrentTransfers int, 
 	}
 
 	return &Node{
-		store:     store,
-		identity:  identity,
-		transfer:  transfer.NewSessionManager(maxConcurrentTransfers),
-		gossip:    gossip.NewGossipSession(store),
-		discovery: discovery.NewFileIndex(),
-		transport: transport,
-		signer:    s,
-		ctx:       ctx,
-		cancel:    cancel,
+		store:              store,
+		identity:           identity,
+		transfer:           transfer.NewSessionManager(maxConcurrentTransfers),
+		gossip:             gossip.NewGossipSession(store),
+		discovery:          discovery.NewFileIndex(),
+		transport:          transport,
+		signer:             s,
+		chain:              transfer.NewStoreChain(store),
+		ctx:                ctx,
+		cancel:             cancel,
 		checkpointInterval: 100,
 	}, nil
 }
@@ -114,26 +124,81 @@ func (n *Node) eventLoop() {
 		default:
 		}
 
-		env, err := n.transport.Recv()
+		var (
+			env *pb.Envelope
+			err error
+		)
+		if cr, ok := n.transport.(interface {
+			RecvContext(context.Context) (*pb.Envelope, error)
+		}); ok {
+			env, err = cr.RecvContext(n.ctx)
+		} else {
+			env, err = n.transport.Recv()
+		}
 		if err != nil {
-			// In a full implementation we would log and possibly apply backoff.
+			// Back off briefly so a closed/broken transport does not spin the CPU.
+			select {
+			case <-n.ctx.Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
 			continue
 		}
 		if env == nil {
 			continue
 		}
-
-		switch payload := env.Payload.(type) {
-		case *pb.Envelope_Gossip:
-			_ = gossip.ProcessGossipPayload(n.store, payload.Gossip)
-		case *pb.Envelope_TransferRequest:
-			_ = n.handleTransferRequest(payload.TransferRequest)
-		case *pb.Envelope_ShareRecord:
-			_ = n.handleShareRecord(payload.ShareRecord)
-		default:
-			// Unknown or unhandled payload type.
-		}
+		n.dispatch(env)
 	}
+}
+
+// dispatch routes one incoming envelope. Session traffic (chunks, record co-signing,
+// transfer responses) goes to the active session's inbox so the event loop never
+// steals it; everything else is handled here.
+func (n *Node) dispatch(env *pb.Envelope) {
+	switch payload := env.Payload.(type) {
+	case *pb.Envelope_Handshake:
+		if _, _, err := transfer.ProcessHandshake(payload.Handshake); err == nil {
+			n.mu.Lock()
+			n.peerHandshake = payload.Handshake
+			n.mu.Unlock()
+		}
+	case *pb.Envelope_Gossip:
+		_ = gossip.ProcessGossipPayload(n.store, payload.Gossip)
+	case *pb.Envelope_ForkEvidence:
+		_ = gossip.StoreForkEvidence(n.store, payload.ForkEvidence)
+	case *pb.Envelope_TransferRequest:
+		_ = n.handleTransferRequest(payload.TransferRequest)
+	case *pb.Envelope_ShareRecord, *pb.Envelope_ChunkBatch, *pb.Envelope_TransferResponse:
+		if inbox := n.inbox(); inbox != nil {
+			inbox.Push(env)
+			return
+		}
+		if rec := env.GetShareRecord(); rec != nil {
+			_ = n.handleShareRecord(rec)
+		}
+	default:
+		// Unknown or unhandled payload type.
+	}
+}
+
+func (n *Node) inbox() *memtransport.Endpoint {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.activeInbox
+}
+
+// SetServicePolicy sets the policy applied to incoming transfer requests.
+func (n *Node) SetServicePolicy(p pb.ServicePolicy) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.policy = p
+}
+
+// SetFileStorage sets the chunk store used to serve files.
+func (n *Node) SetFileStorage(fs transfer.FileStorage) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.files = fs
 }
 
 func (n *Node) checkpointLoop() {
@@ -162,6 +227,11 @@ func (n *Node) checkpointLoop() {
 			if err != nil {
 				continue
 			}
+			if n.signer != nil {
+				if sig, err := n.signer.Sign(dag.CheckpointSignableBytes(cp)); err == nil {
+					cp.DeviceSig = sig
+				}
+			}
 			if err := n.store.InsertCheckpoint(cp); err == nil {
 				n.lastCheckpointAt = cp.GetTimestamp()
 			}
@@ -181,50 +251,68 @@ func (n *Node) handleTransferRequest(req *pb.TransferRequest) error {
 	}
 
 	sessionID := fmt.Sprintf("%x:%x", req.GetRequesterPubkey(), req.GetFileHash())
-	s, ok := n.transfer.Get(sessionID)
-	if !ok {
-		s = transfer.NewSession(
-			sessionID,
-			transfer.DirectionInbound,
-			req.GetFileHash(),
-			n.transport,
-			storeChainAppender{store: n.store},
-			storeBalanceChecker{store: n.store},
-			n.signer,
-		)
-		s.ID = sessionID
-		s.SetPendingRequest(req)
-		s.SetPolicyStore(n.store)
-		_ = n.transfer.Add(s)
-		go func(sess *transfer.TransferSession) {
-			_ = sess.RunSession(n.ctx)
-			n.transfer.RemoveCompleted()
-		}(s)
-	} else {
-		s.SetPendingRequest(req)
+	if _, ok := n.transfer.Get(sessionID); ok {
+		return fmt.Errorf("transfer already in progress: %s", sessionID)
 	}
+
+	n.mu.Lock()
+	if n.activeInbox != nil {
+		n.mu.Unlock()
+		return fmt.Errorf("another transfer is active on this link")
+	}
+	inbox := memtransport.NewInbox(n.transport.PeerID(), n.transport.Send)
+	n.activeInbox = inbox
+	policy := n.policy
+	files := n.files
+	n.mu.Unlock()
+
+	s := transfer.NewSession(
+		sessionID,
+		transfer.DirectionInbound,
+		req.GetFileHash(),
+		inbox,
+		n.chain,
+		storeBalanceChecker{store: n.store},
+		n.signer,
+	)
+	s.ID = sessionID
+	s.SetPendingRequest(req)
+	s.SetPolicyStore(n.store)
+	s.SetLocalPubKey(n.identity.Pubkey)
+	s.SetLocalPolicy(policy)
+	s.SetFileStorage(files)
+	s.SetPeerHandshakeProvider(func() *pb.HandshakeMsg {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		return n.peerHandshake
+	})
+	if err := n.transfer.Add(s); err != nil {
+		n.mu.Lock()
+		n.activeInbox = nil
+		n.mu.Unlock()
+		return err
+	}
+	go func(sess *transfer.TransferSession) {
+		_ = sess.RunSession(n.ctx)
+		n.mu.Lock()
+		if n.activeInbox == inbox {
+			n.activeInbox = nil
+		}
+		n.mu.Unlock()
+		n.transfer.RemoveCompleted()
+	}(s)
 	return nil
 }
 
+// handleShareRecord ingests a co-signed record learned from a peer outside of a
+// transfer. Fork detection compares it against the record we already hold at the
+// same chain index for each party (not against itself).
 func (n *Node) handleShareRecord(record *pb.ShareRecord) error {
 	if record == nil {
 		return fmt.Errorf("share record is nil")
 	}
-	if err := dag.ValidateShareRecord(record); err != nil {
-		return err
-	}
-	if err := n.store.InsertRecord(record); err != nil {
-		return err
-	}
-
-	// Best-effort fork detection with latest local record.
-	latest, err := n.store.GetLatestRecord(record.GetSenderPubkey())
-	if err == nil && latest != nil {
-		if fork := dag.DetectFork(latest, record, record.GetSenderPubkey()); fork != nil {
-			_ = n.store.InsertForkEvidence(fork)
-		}
-	}
-	return nil
+	_, err := gossip.IngestRecord(n.store, record)
+	return err
 }
 
 func (n *Node) AdvertiseFile(meta *pb.FileMeta, chunkIndices []uint32) (*discovery.Advertisement, error) {
@@ -265,14 +353,6 @@ func (n *Node) AuthorizeFileRequest(capability *pb.FileCapability, requesterPubK
 	return discovery.ValidateCapability(capability, requesterPubKey, now)
 }
 
-type storeChainAppender struct {
-	store *storage.Store
-}
-
-func (s storeChainAppender) AppendRecord(record *pb.ShareRecord) error {
-	return s.store.InsertRecord(record)
-}
-
 type storeBalanceChecker struct {
 	store *storage.Store
 }
@@ -288,4 +368,3 @@ func (s storeBalanceChecker) EffectiveBalance(records []*pb.ShareRecord, peerPub
 	}
 	return credit.ComputeEffectiveBalance(records, peerPubKey, peerCreatedAt, now, params)
 }
-

@@ -81,7 +81,12 @@ object NativeHooks {
     }
 
     @JvmStatic
-    fun onGetPublicKey(): ByteArray = runCatching { getSigningKeyPair().public.encoded }
+    // The core expects the raw 32-byte Ed25519 key; Java encodes it as X.509
+    // SubjectPublicKeyInfo (12-byte prefix + 32 key bytes).
+    fun onGetPublicKey(): ByteArray = runCatching {
+        val encoded = getSigningKeyPair().public.encoded
+        if (encoded.size == 44) encoded.copyOfRange(12, 44) else encoded
+    }
         .onFailure { Log.e(TAG, "onGetPublicKey failed: ${it.message}", it) }
         .getOrElse { ByteArray(0) }
     @JvmStatic

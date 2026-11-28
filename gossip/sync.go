@@ -1,6 +1,7 @@
 package gossip
 
 import (
+	"bytes"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -37,14 +38,18 @@ func BuildGossipPayload(store *storage.Store) (*pb.GossipPayload, error) {
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, fmt.Errorf("load latest checkpoint: %w", err)
 		}
-		payload.LatestCheckpoint = latest
-
-		forks, err := store.GetForkEvidence(selfSummary.GetPubkey())
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("load fork evidence: %w", err)
+		// Only gossip checkpoints we can vouch for (signed by us).
+		if latest != nil && len(latest.GetDeviceSig()) > 0 {
+			payload.LatestCheckpoint = latest
 		}
-		payload.ForkEvidence = forks
 	}
+
+	// Fork evidence against any device is the highest-priority gossip item.
+	forks, err := store.ListForkEvidence(defaultGossipMaxItems)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("load fork evidence: %w", err)
+	}
+	payload.ForkEvidence = forks
 
 	files, err := store.ListFiles(defaultPeerSummaryLimit, 0)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -55,46 +60,90 @@ func BuildGossipPayload(store *storage.Store) (*pb.GossipPayload, error) {
 	return ApplyByteBudget(payload, defaultGossipMaxItems), nil
 }
 
+// ProcessGossipPayload ingests a peer's gossip. Every item is validated before it
+// is stored: fork evidence must prove a fork, checkpoints must carry a valid device
+// signature, and file metadata must carry a valid origin signature. Invalid items
+// are dropped individually; the call only fails on missing inputs or store errors.
 func ProcessGossipPayload(store *storage.Store, payload *pb.GossipPayload) error {
+	_, err := ProcessGossipPayloadReport(store, payload)
+	return err
+}
+
+// GossipReport summarises what ProcessGossipPayloadReport accepted and rejected.
+type GossipReport struct {
+	NewForkEvidence []*pb.ForkEvidence
+	Rejected        int
+}
+
+func ProcessGossipPayloadReport(store *storage.Store, payload *pb.GossipPayload) (*GossipReport, error) {
 	if store == nil {
-		return fmt.Errorf("store is required")
+		return nil, fmt.Errorf("store is required")
 	}
 	if payload == nil {
-		return fmt.Errorf("gossip payload is required")
+		return nil, fmt.Errorf("gossip payload is required")
 	}
+	report := &GossipReport{}
 
-	if payload.GetSelfSummary() != nil {
-		if err := store.UpsertPeer(payload.GetSelfSummary()); err != nil {
-			return fmt.Errorf("upsert self summary: %w", err)
+	// Peer summaries are unsigned hints; never let them describe our own identity.
+	var localPub []byte
+	if id, err := store.GetIdentity(); err == nil {
+		localPub = id.Pubkey
+	}
+	upsert := func(peer *pb.PeerInfo) error {
+		if peer == nil || len(peer.GetPubkey()) == 0 {
+			return nil
 		}
-	}
-
-	for _, peer := range payload.GetPeerSummaries() {
-		if peer == nil {
-			continue
+		if len(localPub) > 0 && bytes.Equal(peer.GetPubkey(), localPub) {
+			return nil
 		}
 		if err := store.UpsertPeer(peer); err != nil {
 			return fmt.Errorf("upsert peer summary: %w", err)
 		}
+		return nil
+	}
+	if err := upsert(payload.GetSelfSummary()); err != nil {
+		return report, err
+	}
+	for _, peer := range payload.GetPeerSummaries() {
+		if err := upsert(peer); err != nil {
+			return report, err
+		}
 	}
 
-	if err := PropagateForkEvidence(store, payload.GetForkEvidence()); err != nil {
-		return err
+	for _, fe := range payload.GetForkEvidence() {
+		if fe == nil {
+			continue
+		}
+		had, err := store.HasForkEvidence(fe.GetDevicePubkey())
+		if err != nil {
+			report.Rejected++
+			continue
+		}
+		if err := StoreForkEvidence(store, fe); err != nil {
+			report.Rejected++
+			continue
+		}
+		if !had {
+			report.NewForkEvidence = append(report.NewForkEvidence, fe)
+		}
 	}
-	if err := PropagateCheckpoint(store, payload.GetLatestCheckpoint()); err != nil {
-		return err
+
+	if cp := payload.GetLatestCheckpoint(); cp != nil {
+		if err := IngestCheckpoint(store, cp); err != nil {
+			report.Rejected++
+		}
 	}
 
 	for _, meta := range payload.GetSeedingFiles() {
 		if meta == nil {
 			continue
 		}
-		if err := store.InsertFileMeta(meta); err != nil {
-			return fmt.Errorf("insert seeding file metadata: %w", err)
+		if err := IngestFileMeta(store, meta); err != nil {
+			report.Rejected++
 		}
 	}
 
-	return nil
+	return report, nil
 }
 
 func buildSelfSummary(store *storage.Store) (*pb.PeerInfo, error) {
