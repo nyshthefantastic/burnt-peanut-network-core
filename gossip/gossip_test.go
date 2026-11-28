@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nyshthefantastic/burnt-peanut-network-core/dag"
 	"github.com/nyshthefantastic/burnt-peanut-network-core/storage"
 	pb "github.com/nyshthefantastic/burnt-peanut-network-core/wire/gen"
 )
@@ -101,8 +102,9 @@ func TestProcessGossipPayloadPropagatesData(t *testing.T) {
 	store := openTestStore(t)
 	defer store.Close()
 
+	ckptPub, ckptPriv := keys(t)
 	checkpoint := &pb.Checkpoint{
-		DevicePubkey: []byte("peer-ckpt"),
+		DevicePubkey: ckptPub,
 		ChainHead:    []byte("ckpt-head"),
 		RecordIndex:  7,
 		Totals: &pb.CumulativeTotals{
@@ -111,17 +113,10 @@ func TestProcessGossipPayloadPropagatesData(t *testing.T) {
 		},
 		RawBalance: 50,
 		Timestamp:  time.Now().Unix(),
-		DeviceSig:  []byte("sig"),
 	}
+	checkpoint.DeviceSig = sign(t, ckptPriv, dag.CheckpointSignableBytes(checkpoint))
 
-	fork := &pb.ForkEvidence{
-		DevicePubkey:  []byte("peer-fork"),
-		RecordA:       &pb.ShareRecord{Id: []byte("a")},
-		RecordB:       &pb.ShareRecord{Id: []byte("b")},
-		ReporterPubkey: []byte("rep"),
-		ReporterSig:   []byte("rep-sig"),
-		DetectedAt:    time.Now().Unix(),
-	}
+	fork := validFork(t)
 
 	payload := &pb.GossipPayload{
 		SelfSummary: &pb.PeerInfo{
@@ -165,7 +160,7 @@ func TestProcessGossipPayloadPropagatesData(t *testing.T) {
 		t.Fatalf("expected peer summary upserted: %v", err)
 	}
 
-	hasFork, err := store.HasForkEvidence([]byte("peer-fork"))
+	hasFork, err := store.HasForkEvidence(fork.GetDevicePubkey())
 	if err != nil {
 		t.Fatalf("check fork evidence: %v", err)
 	}
@@ -173,7 +168,7 @@ func TestProcessGossipPayloadPropagatesData(t *testing.T) {
 		t.Fatalf("expected fork evidence to be stored")
 	}
 
-	latest, err := store.GetLatestCheckpoint([]byte("peer-ckpt"))
+	latest, err := store.GetLatestCheckpoint(ckptPub)
 	if err != nil {
 		t.Fatalf("load latest checkpoint: %v", err)
 	}

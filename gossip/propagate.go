@@ -16,8 +16,8 @@ func PropagateForkEvidence(store *storage.Store, evidence []*pb.ForkEvidence) er
 		if e == nil {
 			continue
 		}
-		if err := store.InsertForkEvidence(e); err != nil {
-			return fmt.Errorf("insert fork evidence: %w", err)
+		if err := StoreForkEvidence(store, e); err != nil {
+			return fmt.Errorf("store fork evidence: %w", err)
 		}
 	}
 	return nil
@@ -31,8 +31,8 @@ func PropagateCheckpoint(store *storage.Store, checkpoint *pb.Checkpoint) error 
 		return nil
 	}
 
-	if err := store.InsertCheckpoint(checkpoint); err != nil {
-		return fmt.Errorf("insert checkpoint: %w", err)
+	if err := IngestCheckpoint(store, checkpoint); err != nil {
+		return fmt.Errorf("ingest checkpoint: %w", err)
 	}
 	return nil
 }

@@ -155,12 +155,22 @@ message HandshakeMsg {
   ServicePolicy policy = 4;
   Checkpoint latest_checkpoint = 5;
   repeated ShareRecord records_since_checkpoint = 6;
+  // Self-reported identity creation time (unix seconds); drives drip allowance.
+  int64 created_at = 7;
 }
 
 enum ServicePolicy {
   POLICY_NONE = 0;
   POLICY_LIGHT = 1;
   POLICY_STRICT = 2;
+}
+
+// Sent by the serving side after it evaluates a TransferRequest.
+// accepted=false ends the session; reason is human-readable.
+message TransferResponse {
+  bytes file_hash = 1;
+  bool accepted = 2;
+  string reason = 3;
 }
 
 message ChunkBatch {
@@ -183,6 +193,7 @@ message Envelope {
     ShareRecord share_record = 4;
     GossipPayload gossip = 5;
     ForkEvidence fork_evidence = 6;
+    TransferResponse transfer_response = 7;
   }
 }
 

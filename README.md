@@ -73,9 +73,9 @@ Burnt Peanut Network enables serverless, offline-first file sharing between mobi
 
 ### Network Layer
 
-**`transfer/`** - File transfer state machine with states: `IDLE → HANDSHAKE → VERIFYING → TRANSFERRING → CO_SIGNING → GOSSIPING → COMPLETE`. Includes handshake protocol (ephemeral key exchange + policy advertisement), three-tier service policy evaluation (`NONE` / `LIGHT` / `STRICT`), chunk batching (up to 64 chunks per batch), co-signing flow, and session recovery for interrupted transfers.
+**`transfer/`** - File transfer state machine with states: `IDLE → HANDSHAKE → VERIFYING → TRANSFERRING → CO_SIGNING → GOSSIPING → COMPLETE`. The serving side verifies the requester (request signature and age, handshake identity, presented record chain, service policy and credit) and answers with a `TransferResponse`; accepted files stream as size-bounded `ChunkBatch`es (≤64 chunks, ≤1 MiB each). The requester verifies every chunk against the signed `FileMeta` (or the whole file against its hash when it has no metadata). Co-signing is three messages: the sender proposes a record with its chain position, the receiver fills in its own position and signs, the sender checks its terms are unchanged and countersigns; both append the identical record and advance their chain heads under a per-node chain lock. Session recovery resumes by requesting only missing chunks.
 
-**`gossip/`** - Piggybacked state sync on peer connections. Exchanges peer summaries, fork evidence, file metadata, and checkpoints. Byte-budget prioritization: fork evidence first, then peer summaries for mutual contacts, then file metadata.
+**`gossip/`** - Piggybacked state sync on peer connections (sent after the handshake and after every transfer). Exchanges peer summaries, fork evidence, file metadata, and checkpoints. Every item is validated before it is stored: fork evidence must contain two valid co-signed records at the same chain index, checkpoints must carry the device signature, and file metadata must carry a valid origin signature. Records learned from peers are checked against stored records at the same index, which is how forks are detected. Byte-budget prioritization: fork evidence first, then peer summaries for mutual contacts, then file metadata.
 
 **`discovery/`** - File index tracking, salted hash advertising for BLE (4-byte prefix with rotating 8-byte salt for privacy), and capability tokens for access control (signed, time-bounded, grantee-specific or bearer).
 
@@ -220,10 +220,18 @@ burnt-peanut-network-core/
 
 ## Status
 
-The Go core library is feature-complete across all protocol layers. An Android demo app with BLE transport is included. Current areas for future work:
+The core loop works end to end: devices earn credit by serving files, spend it by downloading, and forked devices are detected and refused. This is covered by in-process two-party tests (`transfer/e2e_test.go`, `integration/`).
 
-- Hardware-backed signing integration (Android Keystore, iOS Secure Enclave)
+Service policies: `NONE` serves anyone (the default); `LIGHT` requires the requester's effective balance to cover the requested bytes, computed from its presented, co-signed chain; `STRICT` additionally requires a high-confidence witnessed checkpoint. A brand-new device accrues drip allowance from its (self-reported) creation time.
+
+Known limitations and future work:
+
+- Hardware-backed signing on iOS (Android uses the Keystore key via the signing callback)
+- Peer records use the BLE link id rather than the handshake identity in some `cabi` peer bookkeeping
+- Session traffic is not yet encrypted (the ECDH secret is derived but unused)
+- Witness collection for checkpoints, so `STRICT` can be satisfied in practice
+- Concurrent sessions in both directions on one BLE link share a receive queue
 - Platform attestation chain validation (Play Integrity, App Attest)
 - Multi-source chunk downloads from different peers
-- Trusted time source for stronger replay protection
+- Trusted time source (identity age and timestamps are self-reported)
 - AddressSanitizer / leak testing across the C boundary

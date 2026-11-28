@@ -7,7 +7,6 @@ import (
 	"time"
 
 	mlcrypto "github.com/nyshthefantastic/burnt-peanut-network-core/crypto"
-	"github.com/nyshthefantastic/burnt-peanut-network-core/dag"
 	"github.com/nyshthefantastic/burnt-peanut-network-core/storage"
 	pb "github.com/nyshthefantastic/burnt-peanut-network-core/wire/gen"
 )
@@ -172,70 +171,7 @@ func TestTransferStateTransitionsInvalid(t *testing.T) {
 	}
 }
 
-func TestRunSessionHappyPath(t *testing.T) {
-	localPub, localPriv, err := mlcrypto.GenerateKeyPair()
-	if err != nil {
-		t.Fatalf("generate local keys: %v", err)
-	}
-	peerPub, peerPriv, err := mlcrypto.GenerateKeyPair()
-	if err != nil {
-		t.Fatalf("generate peer keys: %v", err)
-	}
-
-	record := &pb.ShareRecord{
-		SenderPubkey:      peerPub,
-		ReceiverPubkey:    localPub,
-		SenderRecordIndex: 1,
-		ReceiverRecordIndex: 1,
-		RequestHash:       []byte("0123456789abcdef0123456789abcdef"),
-		FileHash:          []byte("file-hash"),
-		BytesTotal:        7,
-		Timestamp:         123,
-		Visibility:        pb.Visibility_VISIBILITY_PUBLIC,
-	}
-	peerSig, err := mlcrypto.Sign(peerPriv, dag.SignableBytes(record))
-	if err != nil {
-		t.Fatalf("sign peer share record: %v", err)
-	}
-	dag.AttachSenderSig(record, peerSig)
-
-	verifyEnv := &pb.Envelope{
-		Payload: &pb.Envelope_Handshake{
-			Handshake: &pb.HandshakeMsg{
-				SessionId:      []byte("session-1"),
-				IdentityPubkey: []byte("peer-pub"),
-				Policy:         pb.ServicePolicy_POLICY_LIGHT,
-			},
-		},
-	}
-	coSignEnv := &pb.Envelope{
-		Payload: &pb.Envelope_ShareRecord{
-			ShareRecord: record,
-		},
-	}
-
-	s := NewSession(
-		"peer-1",
-		DirectionOutbound,
-		[]byte("file-hash"),
-		&mockTransport{
-			peerID:    "peer-1",
-			recvQueue: []*pb.Envelope{verifyEnv, coSignEnv},
-		},
-		&mockChainAppender{},
-		&mockBalanceChecker{value: 1},
-		&mockSigner{priv: localPriv},
-	)
-
-	ctx := context.Background()
-	if err := s.RunSession(ctx); err != nil {
-		t.Fatalf("RunSession returned error: %v", err)
-	}
-
-	if s.State != StateComplete {
-		t.Fatalf("expected final state %q, got %q", StateComplete, s.State)
-	}
-}
+// Full session behaviour is covered end-to-end in e2e_test.go.
 
 func TestCheckpointAndRecoverSessions(t *testing.T) {
 	tmpDir := t.TempDir()

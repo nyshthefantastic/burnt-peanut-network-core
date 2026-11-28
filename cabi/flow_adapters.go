@@ -154,6 +154,44 @@ func (t *cabiPeerTransport) Recv() (*pb.Envelope, error) {
 	}
 }
 
+// RecvContext is Recv with cancellation, so sessions can time out instead of
+// blocking forever on a silent peer.
+func (t *cabiPeerTransport) RecvContext(ctx context.Context) (*pb.Envelope, error) {
+	cur := t
+	seen := make(map[*cabiPeerTransport]struct{})
+	for {
+		if cur == nil {
+			return nil, fmt.Errorf("nil transport")
+		}
+		if _, dup := seen[cur]; dup {
+			return nil, fmt.Errorf("cabiPeerTransport: delegate cycle in Recv")
+		}
+		seen[cur] = struct{}{}
+		if env, ok := cur.takePreRecv(); ok {
+			return env, nil
+		}
+		if d := cur.delegate(); d != nil {
+			cur = d
+			continue
+		}
+		select {
+		case env, ok := <-cur.incoming:
+			if !ok {
+				// Link was merged into a survivor; continue on the delegate.
+				if d := cur.delegate(); d != nil {
+					cur = d
+					seen = make(map[*cabiPeerTransport]struct{})
+					continue
+				}
+				return nil, fmt.Errorf("transport closed")
+			}
+			return env, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
 func (t *cabiPeerTransport) TryRecv() (*pb.Envelope, bool) {
 	cur := t
 	seen := make(map[*cabiPeerTransport]struct{})
@@ -238,14 +276,6 @@ func (t *cabiPeerTransport) enqueue(env *pb.Envelope) {
 	cur.enqueueLocked(env)
 }
 
-type cabiChainAppender struct {
-	store *storage.Store
-}
-
-func (a cabiChainAppender) AppendRecord(record *pb.ShareRecord) error {
-	return a.store.InsertRecord(record)
-}
-
 type cabiBalanceChecker struct {
 	store *storage.Store
 }
@@ -266,12 +296,17 @@ type cabiSigner struct {
 }
 
 func (s cabiSigner) Sign(message []byte) ([]byte, error) {
-	// For mobile MVP we always attempt callback signing first.
-	// This works with either real secure element or temporary software-backed callbacks.
+	// Prefer the native secure key, but only accept its signature if it verifies
+	// against our identity key; otherwise peers would reject everything we sign.
 	if s.node.Callbacks != nil {
 		if sig, code := s.node.Callbacks.SignWithSecureKey(message); code == ML_OK {
-			return sig, nil
+			if ok, err := crypto.Verify(s.node.Identity.Pubkey, message, sig); err == nil && ok {
+				return sig, nil
+			}
 		}
+	}
+	if len(s.node.Identity.PrivateKey) == 0 {
+		return nil, fmt.Errorf("no signing key matches the identity public key")
 	}
 	return crypto.Sign(s.node.Identity.PrivateKey, message)
 }
@@ -299,6 +334,15 @@ func (s cabiFileStorage) HasChunk(fileHash []byte, chunkIndex uint32) (bool, err
 	return s.node.Callbacks.HasChunk(fileHash, chunkIndex), nil
 }
 
+// DeleteChunk discards a corrupt download. Native storage only deletes whole files,
+// which is what we want when a download fails verification.
+func (s cabiFileStorage) DeleteChunk(fileHash []byte, _ uint32) error {
+	if code := s.node.Callbacks.DeleteFile(fileHash); code != ML_OK {
+		return codeToError(code)
+	}
+	return nil
+}
+
 func ensurePeerTransport(node *NodeContext, peerID uintptr) *cabiPeerTransport {
 	node.mu.Lock()
 	defer node.mu.Unlock()
@@ -319,12 +363,15 @@ func startSession(node *NodeContext, peerID uintptr, req *pb.TransferRequest, di
 	peerKey := fmt.Sprintf("%d", peerID)
 	s, ok := node.Transfer.Get(sessionID)
 	if !ok {
+		if node.Chain == nil {
+			node.Chain = transfer.NewStoreChain(node.Store)
+		}
 		s = transfer.NewSession(
 			peerKey,
 			direction,
 			req.GetFileHash(),
 			t,
-			cabiChainAppender{store: node.Store},
+			node.Chain,
 			cabiBalanceChecker{store: node.Store},
 			cabiSigner{node: node},
 		)
@@ -332,6 +379,18 @@ func startSession(node *NodeContext, peerID uintptr, req *pb.TransferRequest, di
 		s.SetPolicyStore(node.Store)
 		s.SetFileStorage(cabiFileStorage{node: node})
 		s.SetLocalPubKey(node.Identity.Pubkey)
+		s.SetLocalPolicy(pb.ServicePolicy(node.Policy))
+		if direction == transfer.DirectionInbound {
+			requester := append([]byte(nil), req.GetRequesterPubkey()...)
+			s.SetPeerHandshakeProvider(func() *pb.HandshakeMsg { return peerHandshakeFor(node, requester) })
+		} else {
+			if pub := peerIdentityFor(node, peerID); len(pub) > 0 {
+				s.SetExpectedPeerPubKey(pub)
+			}
+			// Refresh our handshake right before requesting so the server evaluates
+			// our current chain (it may have grown since we connected).
+			sendHandshake(node, peerID, nil)
+		}
 		// Must set before RunSession: handleTransferring skips chunk work when pendingRequest is nil
 		// (race caused sender to jump to CoSigning without ChunkBatch — matches "no chunks" on receiver).
 		s.SetPendingRequest(req)
@@ -339,8 +398,14 @@ func startSession(node *NodeContext, peerID uintptr, req *pb.TransferRequest, di
 			return err
 		}
 		go func(sess *transfer.TransferSession) {
-			if err := sess.RunSession(context.Background()); err != nil {
-				fmt.Printf("[cabi][session] run failed sessionID=%s peer=%s dir=%s err=%v\n", sess.ID, sess.PeerID, sess.Direction, err)
+			err := sess.RunSession(context.Background())
+			if node.Callbacks != nil {
+				if err != nil {
+					fmt.Printf("[cabi][session] run failed sessionID=%s peer=%s dir=%s err=%v\n", sess.ID, sess.PeerID, sess.Direction, err)
+					node.Callbacks.NotifyTransferFailed(peerID, errorToCode(err))
+				} else if sess.CurrentState() == transfer.StateComplete {
+					node.Callbacks.NotifyTransferComplete(peerID, sess.FileHash)
+				}
 			}
 			node.Transfer.RemoveCompleted()
 		}(s)

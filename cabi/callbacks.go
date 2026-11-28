@@ -95,6 +95,9 @@ func (nc *NativeCallbacks) SignWithSecureKey(data []byte) ([]byte, int32) {
 }
 
 func (nc *NativeCallbacks) GetPublicKey() ([]byte, int32) {
+	if nc.raw.get_public_key == nil {
+		return nil, ML_ERR_INTERNAL
+	}
 	// Ed25519 public key is 32 bytes
 	pubOut := make([]byte, 32)
 
@@ -191,6 +194,9 @@ func (nc *NativeCallbacks) HasChunk(fileHash []byte, chunkIndex uint32) bool {
 }
 
 func (nc *NativeCallbacks) DeleteFile(fileHash []byte) int32 {
+	if nc.raw.delete_file == nil {
+		return ML_ERR_INTERNAL
+	}
 	cHash := C.CBytes(fileHash)
 	defer C.free(cHash)
 

@@ -84,3 +84,47 @@ func TestStartSessionAddsTransferSession(t *testing.T) {
 		t.Fatalf("expected exactly one active session, got %d", node.Transfer.ActiveCount())
 	}
 }
+
+func TestHandlePeerHandshakeRecordsPeerIdentity(t *testing.T) {
+	node := testNodeContext(t)
+	peer, err := identity.NewIdentity(testStoreForPeer(t))
+	if err != nil {
+		t.Fatalf("peer identity: %v", err)
+	}
+	hs := &pb.HandshakeMsg{SessionId: []byte("s"), IdentityPubkey: peer.Pubkey, Policy: pb.ServicePolicy_POLICY_NONE}
+	if err := handlePeerHandshake(node, 9, hs); err != nil {
+		t.Fatalf("handle handshake: %v", err)
+	}
+	if got := peerHandshakeFor(node, peer.Pubkey); got != hs {
+		t.Fatalf("handshake not stored by identity")
+	}
+	if got := peerIdentityFor(node, 9); string(got) != string(peer.Pubkey) {
+		t.Fatalf("peer identity not bound to link")
+	}
+	// Our own identity echoed back must be refused.
+	self := &pb.HandshakeMsg{SessionId: []byte("s"), IdentityPubkey: node.Identity.Pubkey}
+	if err := handlePeerHandshake(node, 10, self); err == nil {
+		t.Fatalf("expected own identity to be rejected")
+	}
+}
+
+func TestBuildLocalHandshakeCarriesIdentityAge(t *testing.T) {
+	node := testNodeContext(t)
+	hs := buildLocalHandshake(node, []byte("eph"))
+	if _, _, err := transfer.ProcessHandshake(hs); err != nil {
+		t.Fatalf("local handshake must be valid: %v", err)
+	}
+	if hs.GetCreatedAt() != node.Identity.CreatedAt {
+		t.Fatalf("handshake created_at=%d want %d", hs.GetCreatedAt(), node.Identity.CreatedAt)
+	}
+}
+
+func testStoreForPeer(t *testing.T) *storage.Store {
+	t.Helper()
+	db, err := storage.OpenDatabase(filepath.Join(t.TempDir(), "peer.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}

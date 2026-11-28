@@ -31,6 +31,7 @@ import (
 	"github.com/nyshthefantastic/burnt-peanut-network-core/credit"
 	"github.com/nyshthefantastic/burnt-peanut-network-core/dag"
 	"github.com/nyshthefantastic/burnt-peanut-network-core/crypto"
+	"github.com/nyshthefantastic/burnt-peanut-network-core/gossip"
 	"github.com/nyshthefantastic/burnt-peanut-network-core/identity"
 	"github.com/nyshthefantastic/burnt-peanut-network-core/storage"
 	"github.com/nyshthefantastic/burnt-peanut-network-core/transfer"
@@ -78,7 +79,11 @@ func ml_node_create(dbPath *C.char, callbacks C.MLCallbacks) C.uintptr_t {
 		SessionKeys:    make(map[uintptr][]byte),
 		SharedSecrets:  make(map[uintptr][]byte),
 		PeerTransports: make(map[uintptr]*cabiPeerTransport),
+		Chain:          transfer.NewStoreChain(db),
+		PeerHandshakes: make(map[string]*pb.HandshakeMsg),
+		PeerIdentities: make(map[uintptr][]byte),
 	}
+	alignIdentityWithNativeKey(node)
 
 	handle := RegisterHandle(node)
 	return C.uintptr_t(handle)
@@ -196,11 +201,6 @@ func ml_share_file(handle C.uintptr_t, fileData *C.uint8_t, length C.int32_t, fi
 
 	const chunkSize = 64 * 1024
 	fileHash := crypto.Hash(data)
-	originSig, sigErr := cabiSigner{node: node}.Sign(fileHash[:])
-	if sigErr != nil {
-		fmt.Printf("[cabi][share] origin signature failed err=%v\n", sigErr)
-		return C.int32_t(ML_ERR_CRYPTO)
-	}
 	chunkHashes := make([][]byte, 0, (len(data)+chunkSize-1)/chunkSize)
 	for i := 0; i < len(data); i += chunkSize {
 		end := i + chunkSize
@@ -223,15 +223,21 @@ func ml_share_file(handle C.uintptr_t, fileData *C.uint8_t, length C.int32_t, fi
 	}
 
 	meta := &pb.FileMeta{
-		FileHash:    fileHash[:],
-		FileName:    name,
-		FileSize:    uint64(len(data)),
-		ChunkSize:   chunkSize,
-		ChunkHashes: chunkHashes,
+		FileHash:     fileHash[:],
+		FileName:     name,
+		FileSize:     uint64(len(data)),
+		ChunkSize:    chunkSize,
+		ChunkHashes:  chunkHashes,
 		OriginPubkey: node.Identity.Pubkey,
-		OriginSig:    originSig,
 		CreatedAt:    time.Now().Unix(),
 	}
+	// Sign the full metadata (not just the file hash) so peers can verify it via gossip.
+	originSig, sigErr := cabiSigner{node: node}.Sign(dag.FileMetaSignableBytes(meta))
+	if sigErr != nil {
+		fmt.Printf("[cabi][share] origin signature failed err=%v\n", sigErr)
+		return C.int32_t(ML_ERR_CRYPTO)
+	}
+	meta.OriginSig = originSig
 	if err := node.Store.InsertFileMeta(meta); err != nil {
 		fmt.Printf("[cabi][share] InsertFileMeta failed hash=%x err=%v\n", fileHash[:], err)
 		return C.int32_t(errorToCode(err))
@@ -570,31 +576,24 @@ func ml_on_peer_connected(handle C.uintptr_t, peerID C.uintptr_t) {
 	}
 
 	sessionPub, sessionPriv, err := crypto.GenerateSessionKeyPair()
-
 	if err != nil {
 		return
 	}
-
-
-	// store the session private key for the peer so we can use it to derive the shared secret later.
+	// Keep the session private key so the shared secret can be derived when the
+	// peer's handshake arrives.
+	node.mu.Lock()
 	node.SessionKeys[pid] = sessionPriv
+	node.mu.Unlock()
 
+	// Handshake: identity, policy, ephemeral key, identity age and our recent
+	// co-signed records (the peer evaluates our credit from these).
 	env := &pb.Envelope{
-		Payload: &pb.Envelope_Handshake{
-			Handshake: &pb.HandshakeMsg{
-				EphemeralPubkey: sessionPub,
-				IdentityPubkey:  node.Identity.Pubkey,
-				Policy:          pb.ServicePolicy(node.Policy),
-			},
-		},
+		Payload: &pb.Envelope_Handshake{Handshake: buildLocalHandshake(node, sessionPub)},
 	}
-
 	data, err := wire.EncodeEnvelope(env)
 	if err != nil {
 		return
 	}
-
-	// Initial handshake advertises identity, policy, and ephemeral session key.
 	node.Callbacks.Send(pid, data)
 }
 
@@ -604,10 +603,11 @@ func ml_on_peer_disconnected(handle C.uintptr_t, peerID C.uintptr_t) {
 	if err != nil {
 		return
 	}
-	delete(node.SessionKeys, uintptr(peerID))
-	delete(node.SharedSecrets, uintptr(peerID))
 	dropped := uintptr(peerID)
 	node.mu.Lock()
+	delete(node.SessionKeys, dropped)
+	delete(node.SharedSecrets, dropped)
+	delete(node.PeerIdentities, dropped)
 	oldT := node.PeerTransports[dropped]
 	delete(node.PeerTransports, dropped)
 	if node.ActivePeer == dropped {
@@ -675,52 +675,56 @@ func ml_on_data_received(handle C.uintptr_t, peerID C.uintptr_t, data *C.uint8_t
 		return
 	}
 
+	pid := uintptr(peerID)
 	switch payload := env.Payload.(type) {
+	case *pb.Envelope_Handshake:
+		// Handshakes are per-connection state, not session traffic.
+		if err := handlePeerHandshake(node, pid, payload.Handshake); err != nil {
+			fmt.Printf("[cabi] handshake rejected peer=%d err=%v\n", pid, err)
+			node.Callbacks.NotifyPeerVerified(pid, false)
+		} else {
+			node.Callbacks.NotifyPeerVerified(pid, true)
+		}
 	case *pb.Envelope_Gossip:
-		for _, peer := range payload.Gossip.GetPeerSummaries() {
-			_ = node.Store.UpsertPeer(peer)
+		report, err := gossip.ProcessGossipPayloadReport(node.Store, payload.Gossip)
+		if err == nil && report != nil {
+			for _, fe := range report.NewForkEvidence {
+				node.Callbacks.NotifyForkDetected(fe.GetDevicePubkey())
+			}
 		}
-		if payload.Gossip.GetSelfSummary() != nil {
-			_ = node.Store.UpsertPeer(payload.Gossip.GetSelfSummary())
-		}
-		for _, f := range payload.Gossip.GetSeedingFiles() {
-			_ = node.Store.InsertFileMeta(f)
-		}
-		if payload.Gossip.GetLatestCheckpoint() != nil {
-			_ = node.Store.InsertCheckpoint(payload.Gossip.GetLatestCheckpoint())
-		}
-		for _, fe := range payload.Gossip.GetForkEvidence() {
-			_ = node.Store.InsertForkEvidence(fe)
-		}
-		node.Callbacks.NotifyGossipReceived(uintptr(peerID))
+		node.Callbacks.NotifyGossipReceived(pid)
 	case *pb.Envelope_ForkEvidence:
 		if payload.ForkEvidence != nil {
-			_ = node.Store.InsertForkEvidence(payload.ForkEvidence)
-			node.Callbacks.NotifyForkDetected(payload.ForkEvidence.GetDevicePubkey())
+			had, _ := node.Store.HasForkEvidence(payload.ForkEvidence.GetDevicePubkey())
+			if err := gossip.StoreForkEvidence(node.Store, payload.ForkEvidence); err == nil && !had {
+				node.Callbacks.NotifyForkDetected(payload.ForkEvidence.GetDevicePubkey())
+			}
 		}
 	case *pb.Envelope_ShareRecord:
-		if payload.ShareRecord != nil {
-			_ = node.Store.InsertRecord(payload.ShareRecord)
+		if payload.ShareRecord == nil {
+			return
 		}
-		ensurePeerTransport(node, uintptr(peerID)).enqueue(env)
+		// During a transfer, records are co-signing traffic for the session (proposals
+		// are unsigned and must not be stored). Otherwise ingest a validated record.
+		if node.Transfer.ActiveCount() > 0 {
+			ensurePeerTransport(node, pid).enqueue(env)
+			return
+		}
+		if fe, err := gossip.IngestRecord(node.Store, payload.ShareRecord); err == nil && fe != nil {
+			node.Callbacks.NotifyForkDetected(fe.GetDevicePubkey())
+		}
 	case *pb.Envelope_TransferRequest:
 		if payload.TransferRequest != nil {
 			_ = node.Store.InsertRequest(payload.TransferRequest)
-			if err := startSession(node, uintptr(peerID), payload.TransferRequest, transfer.DirectionInbound); err != nil {
-				fmt.Printf("[cabi] startSession inbound failed peer=%d hash=%x err=%v\n", uintptr(peerID), payload.TransferRequest.GetFileHash(), err)
+			if err := startSession(node, pid, payload.TransferRequest, transfer.DirectionInbound); err != nil {
+				fmt.Printf("[cabi] startSession inbound failed peer=%d hash=%x err=%v\n", pid, payload.TransferRequest.GetFileHash(), err)
 			}
 		}
 	case *pb.Envelope_ChunkBatch:
-		// Chunk persistence is delegated to native chunk storage callbacks.
-		batch := payload.ChunkBatch
-		if batch != nil {
-			for _, chunk := range batch.GetChunks() {
-				_ = node.Callbacks.WriteChunk(batch.GetFileHash(), chunk.GetChunkIndex(), chunk.GetData())
-			}
-		}
-		ensurePeerTransport(node, uintptr(peerID)).enqueue(env)
-	case *pb.Envelope_Handshake:
-		ensurePeerTransport(node, uintptr(peerID)).enqueue(env)
+		// Chunks are verified and persisted by the receiving session, never here.
+		ensurePeerTransport(node, pid).enqueue(env)
+	case *pb.Envelope_TransferResponse:
+		ensurePeerTransport(node, pid).enqueue(env)
 	}
 }
 
